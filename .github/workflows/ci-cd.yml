@@ -1,0 +1,73 @@
+name: CI/CD
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build, test and package
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Cache Maven dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-maven-
+
+      - name: Build, test, check style and package
+        run: mvn -B clean verify
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: target/surefire-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload executable JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: cashflow-jar
+          path: target/cashflow.jar
+          if-no-files-found: error
+          retention-days: 30
+
+  deploy:
+    name: Deploy and verify artifact
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Download built JAR
+        uses: actions/download-artifact@v4
+        with:
+          name: cashflow-jar
+          path: dist
+
+      - name: Smoke test deployed artifact
+        run: |
+          printf 'help\nexit\n' | java -jar dist/cashflow.jar "$RUNNER_TEMP/cashflow-deploy-smoke"

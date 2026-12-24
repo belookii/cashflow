@@ -150,7 +150,9 @@ mvn verify     # тесты + Checkstyle + сборка исполняемого
 ```
 
 Тесты покрывают модель и подсчёты, авторизацию, бюджеты и оповещения, сохранение/загрузку, экспорт/импорт
-и полные CLI-сценарии. GitHub Actions (`.github/workflows/ci.yml`) выполняет `mvn -B verify` при push и pull request.
+и полные CLI-сценарии. GitHub Actions (`.github/workflows/ci-cd.yml`) при push и pull request выполняет
+`mvn -B clean verify`, кэширует зависимости Maven, сохраняет `cashflow.jar` и отчёты тестов в артефактах,
+затем проверяет запуск собранного JAR в джобе `deploy`.
 
 ## Структура репозитория
 
@@ -158,6 +160,6 @@ mvn verify     # тесты + Checkstyle + сборка исполняемого
 src/main/java/com/promoit/cashflow/   # исходный код приложения
 src/test/java/com/promoit/cashflow/   # тесты и тестовые заглушки
 config/checkstyle/checkstyle.xml      # правила оформления кода
-.github/workflows/ci.yml              # автоматическая проверка сборки
+.github/workflows/ci-cd.yml           # CI/CD: сборка, тесты, кэш, артефакты и проверка деплоя
 pom.xml                               # зависимости, плагины и точка входа
 ```
