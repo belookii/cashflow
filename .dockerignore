@@ -1,0 +1,9 @@
+target/
+data/
+.git/
+.github/
+.idea/
+.gigaide/
+*.md
+task.md
+report*.pdf

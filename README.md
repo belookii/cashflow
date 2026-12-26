@@ -25,6 +25,39 @@ java -jar target/cashflow.jar
 java -jar target/cashflow.jar /path/to/data
 ```
 
+## Docker-образ
+
+Образ публикуется в GitHub Container Registry (GHCR) при каждом пуше в `master`:
+`ghcr.io/belookii/cashflow:1.0.<номер запуска>` и `ghcr.io/belookii/cashflow:latest`.
+Сборка многоэтапная (multistage): Maven-этап собирает JAR, в финальный образ копируется только
+`cashflow.jar` и JRE 17 (Alpine).
+
+Локальная сборка:
+
+```bash
+docker build -t cashflow:local .
+docker run --rm -it cashflow:local
+```
+
+Скачивание и запуск опубликованного образа (если пакет приватный, сначала `docker login ghcr.io -u <логин>` с Personal Access Token с правом `read:packages`):
+
+```bash
+docker pull ghcr.io/belookii/cashflow:latest
+docker run --rm -it ghcr.io/belookii/cashflow:latest
+```
+
+Для сохранения данных между запусками смонтируйте том в `/app/data` (или передайте другой путь аргументом):
+
+```bash
+docker run --rm -it -v cashflow-data:/app/data ghcr.io/belookii/cashflow:latest
+```
+
+Неинтерактивная проверка:
+
+```bash
+printf 'help\nexit\n' | docker run --rm -i ghcr.io/belookii/cashflow:latest
+```
+
 Для корректного вывода кириллицы в Windows terminal выполните `chcp 65001` перед запуском.
 
 Приложение работает в цикле: вводите команды, `exit` завершает работу и сохраняет данные.
@@ -152,7 +185,8 @@ mvn verify     # тесты + Checkstyle + сборка исполняемого
 Тесты покрывают модель и подсчёты, авторизацию, бюджеты и оповещения, сохранение/загрузку, экспорт/импорт
 и полные CLI-сценарии. GitHub Actions (`.github/workflows/ci-cd.yml`) при push и pull request выполняет
 `mvn -B clean verify`, кэширует зависимости Maven, сохраняет `cashflow.jar` и отчёты тестов в артефактах,
-затем проверяет запуск собранного JAR в джобе `deploy`.
+затем проверяет запуск собранного JAR в джобе `deploy`. При push в `master` джоба `docker` собирает
+многоэтапный Docker-образ, тегирует его (`1.0.<run_number>` и `latest`), публикует в GHCR и проверяет запуск контейнера.
 
 ## Структура репозитория
 
@@ -160,6 +194,8 @@ mvn verify     # тесты + Checkstyle + сборка исполняемого
 src/main/java/com/promoit/cashflow/   # исходный код приложения
 src/test/java/com/promoit/cashflow/   # тесты и тестовые заглушки
 config/checkstyle/checkstyle.xml      # правила оформления кода
-.github/workflows/ci-cd.yml           # CI/CD: сборка, тесты, кэш, артефакты и проверка деплоя
+Dockerfile                            # multistage-сборка образа (Maven + JRE Alpine)
+.dockerignore                         # исключения для контекста Docker
+.github/workflows/ci-cd.yml           # CI/CD: сборка, тесты, кэш, артефакты и публикация образа в GHCR
 pom.xml                               # зависимости, плагины и точка входа
 ```
