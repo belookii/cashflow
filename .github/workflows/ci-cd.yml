@@ -2,16 +2,57 @@ name: CI/CD
 
 on:
   push:
+    branches: [master]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-jobs:
-  build:
-    name: Build, test and package
-    runs-on: ubuntu-latest
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository }}
+  APP_VERSION: 1.0.0
+  JAVA_VERSION: '17'
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Stage 1. Quality gates: security checks and static analysis of the code
+  # ---------------------------------------------------------------------------
+  secret-scan:
+    name: Secret scanning (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan the repository for leaked secrets
+        run: |
+          docker run --rm -v "${GITHUB_WORKSPACE}:/repo" zricethezav/gitleaks:latest \
+            detect --source /repo --redact --verbose \
+            --report-format sarif --report-path /repo/gitleaks.sarif
+
+      - name: Upload secret scanning report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitleaks-report
+          path: gitleaks.sarif
+          if-no-files-found: ignore
+          retention-days: 30
+
+  sast:
+    name: SAST (CodeQL)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -20,7 +61,134 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: java-kotlin
+          queries: security-extended
+
+      - name: Build the project for analysis
+        uses: github/codeql-action/autobuild@v3
+
+      - name: Run CodeQL analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: /language:java-kotlin
+
+  sca:
+    name: SCA (Trivy + dependency review)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Review dependencies of a pull request
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high
+
+      - name: Scan dependencies for known vulnerabilities (SARIF)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: sarif
+          output: trivy-fs.sarif
+          exit-code: '0'
+
+      - name: Scan dependencies for known vulnerabilities (table)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: table
+          output: trivy-fs.txt
+          exit-code: '0'
+
+      - name: Publish SCA results
+        if: always()
+        run: |
+          {
+            echo "### SCA report (Trivy filesystem scan)"
+            echo '```'
+            cat trivy-fs.txt || echo "no report produced"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SCA reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sca-reports
+          path: |
+            trivy-fs.sarif
+            trivy-fs.txt
+          if-no-files-found: ignore
+          retention-days: 30
+
+  iac-lint:
+    name: IaC lint (Hadolint + ansible-lint)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Lint the Dockerfile with Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: error
+          output-file: hadolint.txt
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Ansible and ansible-lint
+        run: |
+          python -m pip install --upgrade pip
+          pip install "ansible-core>=2.17" ansible-lint
+          ansible-galaxy collection install -r ansible/requirements.yml
+
+      - name: Lint the Ansible playbook
+        run: ansible-lint ansible/playbook.yml | tee ansible-lint.txt
+
+      - name: Upload IaC lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iac-lint-reports
+          path: |
+            hadolint.txt
+            ansible-lint.txt
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # Stage 2. Tests: unit and persistence integration tests
+  # ---------------------------------------------------------------------------
+  test:
+    name: Unit and integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
 
       - name: Cache Maven dependencies
         uses: actions/cache@v4
@@ -30,8 +198,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-maven-
 
-      - name: Build, test, check style and package
-        run: mvn -B clean verify
+      - name: Compile, run unit and integration tests, check style and package
+        run: mvn -B -ntp clean verify
 
       - name: Upload test reports
         if: always()
@@ -40,7 +208,7 @@ jobs:
           name: surefire-reports
           path: target/surefire-reports/
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 30
 
       - name: Upload executable JAR
         uses: actions/upload-artifact@v4
@@ -50,37 +218,65 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  deploy:
-    name: Deploy and verify artifact
-    needs: build
+  # ---------------------------------------------------------------------------
+  # Stage 3. E2E scenario executed against the Docker image
+  # ---------------------------------------------------------------------------
+  e2e:
+    name: E2E scenario (Docker image)
+    needs: test
     runs-on: ubuntu-latest
-
     steps:
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Download built JAR
-        uses: actions/download-artifact@v4
-        with:
-          name: cashflow-jar
-          path: dist
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
-      - name: Smoke test deployed artifact
+      - name: Build the image under test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: cashflow:e2e
+          build-args: APP_VERSION=${{ env.APP_VERSION }}-e2e
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run the end-to-end scenario
+        run: bash e2e/e2e-cli.sh cashflow:e2e e2e-report
+
+      - name: Publish the E2E report
+        if: always()
         run: |
-          printf 'help\nexit\n' | java -jar dist/cashflow.jar "$RUNNER_TEMP/cashflow-deploy-smoke"
+          {
+            echo "### E2E scenario report"
+            echo '```'
+            cat e2e-report/e2e-report.txt || echo "no report produced"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-  docker:
-    name: Build and publish Docker image
-    needs: build
-    if: github.event_name == 'push'
+      - name: Upload the E2E report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-report
+          path: e2e-report/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # Stage 4. Publish the image: version tag + immutable commit tag + latest
+  # ---------------------------------------------------------------------------
+  publish:
+    name: Publish Docker image
+    needs: [test, e2e, sast, sca, secret-scan, iac-lint]
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-
+    outputs:
+      version: ${{ steps.tags.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -96,25 +292,174 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Prepare image tags and labels
-        id: meta
+        id: tags
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ env.IMAGE_NAME }}
           tags: |
-            type=raw,value=1.0.${{ github.run_number }}
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/master' }}
+            type=raw,value=${{ env.APP_VERSION }}-${{ github.run_number }}
+            type=sha,prefix=${{ env.APP_VERSION }}-sha-,format=short
+            type=raw,value=latest
 
-      - name: Build and push Docker image
+      - name: Build and push the image
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: ${{ steps.tags.outputs.labels }}
+          build-args: APP_VERSION=${{ env.APP_VERSION }}-${{ github.run_number }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Verify published image
+      - name: Scan the published image for vulnerabilities (SARIF)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ env.APP_VERSION }}-${{ github.run_number }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: sarif
+          output: trivy-image.sarif
+          exit-code: '0'
+
+      - name: Scan the published image for vulnerabilities (table)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ env.APP_VERSION }}-${{ github.run_number }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: table
+          output: trivy-image.txt
+          exit-code: '0'
+
+      - name: Verify the published image
+        id: verify
         run: |
-          docker pull ghcr.io/${{ github.repository }}:1.0.${{ github.run_number }}
-          printf 'help\nexit\n' | docker run --rm -i ghcr.io/${{ github.repository }}:1.0.${{ github.run_number }}
+          IMAGE="${{ env.IMAGE_NAME }}:${{ env.APP_VERSION }}-${{ github.run_number }}"
+          docker pull "$IMAGE"
+          VERSION_OUTPUT="$(docker run --rm "$IMAGE" --version)"
+          echo "version=${VERSION_OUTPUT}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Published image"
+            echo "- Image: \`${IMAGE}\`"
+            echo "- App version: \`${VERSION_OUTPUT}\`"
+            echo "- Digest: \`$(docker inspect --format='{{index .RepoDigests}}' "$IMAGE")\`"
+            echo
+            echo "### Image scan (Trivy)"
+            echo '```'
+            cat trivy-image.txt || echo "no report produced"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload image scan reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-scan-reports
+          path: |
+            trivy-image.sarif
+            trivy-image.txt
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # Stage 5. Deploy the published image to the remote host with Ansible
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy with Ansible
+    needs: publish
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Ansible and the Docker collection
+        run: |
+          python -m pip install --upgrade pip
+          pip install "ansible-core>=2.17"
+          ansible-galaxy collection install -r ansible/requirements.yml
+
+      - name: Prepare the SSH key and inventory from repository secrets
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_KEY: ${{ secrets.SSH_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/cashflow_deploy
+          chmod 600 ~/.ssh/cashflow_deploy
+          cat > ansible/inventory/hosts.ini <<EOF
+          [app]
+          cashflow ansible_host=${SSH_HOST} ansible_user=${SSH_USER} ansible_port=${SSH_PORT:-22}
+          EOF
+          cat ansible/inventory/hosts.ini
+
+      - name: Deploy the published image
+        env:
+          CASHFLOW_IMAGE_REPOSITORY: ${{ env.IMAGE_NAME }}
+          CASHFLOW_IMAGE_TAG: ${{ env.APP_VERSION }}-${{ github.run_number }}
+          CASHFLOW_REGISTRY: ghcr.io
+          CASHFLOW_REGISTRY_USER: ${{ github.actor }}
+          CASHFLOW_REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANSIBLE_HOST_KEY_CHECKING: 'False'
+        run: |
+          set -euo pipefail
+          cd ansible
+          ansible-playbook -i inventory/hosts.ini playbook.yml \
+            --private-key ~/.ssh/cashflow_deploy | tee ../deploy-first-run.log
+
+      - name: Run the same deployment again to prove idempotency
+        env:
+          CASHFLOW_IMAGE_REPOSITORY: ${{ env.IMAGE_NAME }}
+          CASHFLOW_IMAGE_TAG: ${{ env.APP_VERSION }}-${{ github.run_number }}
+          CASHFLOW_REGISTRY: ghcr.io
+          CASHFLOW_REGISTRY_USER: ${{ github.actor }}
+          CASHFLOW_REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANSIBLE_HOST_KEY_CHECKING: 'False'
+        run: |
+          set -euo pipefail
+          cd ansible
+          ansible-playbook -i inventory/hosts.ini playbook.yml \
+            --private-key ~/.ssh/cashflow_deploy | tee ../deploy-second-run.log
+
+      - name: Check the Ansible recap of both runs
+        run: |
+          set -euo pipefail
+          SECOND_RECAP="$(grep -E 'changed=' deploy-second-run.log | tail -n 1)"
+          {
+            echo "### Ansible deployment"
+            echo "- Image: \`${IMAGE_NAME}:${APP_VERSION}-${GITHUB_RUN_NUMBER}\`"
+            echo "- First run recap: \`$(grep -E 'changed=' deploy-first-run.log | tail -n 1)\`"
+            echo "- Second run recap (idempotency): \`${SECOND_RECAP}\`"
+            echo '```'
+            grep -E 'Image deployed|Container:|Data volume|changed=' deploy-second-run.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if echo "$SECOND_RECAP" | grep -q 'changed=0'; then
+            echo "Idempotency confirmed: the second Ansible run changed nothing"
+          else
+            echo "::error::The second Ansible run reported changes: ${SECOND_RECAP}"
+            exit 1
+          fi
+
+      - name: Upload deployment logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ansible-deploy-logs
+          path: |
+            deploy-first-run.log
+            deploy-second-run.log
+          if-no-files-found: ignore
+          retention-days: 30

@@ -1,0 +1,4 @@
+# Example inventory. The real file (inventory/hosts.ini) is generated in the
+# GitHub Actions workflow from repository secrets and is never committed.
+[app]
+cashflow ansible_host=203.0.113.10 ansible_user=deploy ansible_port=22

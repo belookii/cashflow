@@ -40,3 +40,15 @@ build/
 ### Mac OS ###
 .DS_Store
 /.idea/
+
+### Ansible / CI ###
+ansible/inventory/hosts.ini
+*.retry
+.ansible/
+deploy-*.log
+e2e-report/
+hadolint.txt
+ansible-lint.txt
+gitleaks.sarif
+trivy-*.sarif
+trivy-*.txt

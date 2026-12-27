@@ -1,0 +1,130 @@
+---
+- name: Deploy the CashFlow Docker image to a remote Linux host
+  hosts: app
+  become: true
+  gather_facts: false
+
+  vars:
+    cashflow_container_name: cashflow
+    cashflow_volume_name: cashflow-data
+    cashflow_data_dir: /app/data
+    cashflow_registry: "{{ lookup('env', 'CASHFLOW_REGISTRY') | default('ghcr.io', true) }}"
+    cashflow_registry_user: "{{ lookup('env', 'CASHFLOW_REGISTRY_USER') }}"
+    cashflow_registry_token: "{{ lookup('env', 'CASHFLOW_REGISTRY_TOKEN') }}"
+    cashflow_image_repository: "{{ lookup('env', 'CASHFLOW_IMAGE_REPOSITORY') }}"
+    cashflow_image_tag: "{{ lookup('env', 'CASHFLOW_IMAGE_TAG') }}"
+    cashflow_image: "{{ cashflow_image_repository }}:{{ cashflow_image_tag }}"
+
+  pre_tasks:
+    - name: Check that deployment parameters were provided
+      ansible.builtin.assert:
+        that:
+          - cashflow_image_repository | length > 0
+          - cashflow_image_tag | length > 0
+          - cashflow_registry_user | length > 0
+          - cashflow_registry_token | length > 0
+        fail_msg: >-
+          Required environment variables are missing:
+          CASHFLOW_IMAGE_REPOSITORY, CASHFLOW_IMAGE_TAG,
+          CASHFLOW_REGISTRY_USER, CASHFLOW_REGISTRY_TOKEN
+        quiet: true
+      no_log: true
+
+    - name: Install Docker Engine and the Docker SDK for Python
+      ansible.builtin.apt:
+        name:
+          - docker.io
+          - python3-docker
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Make sure the Docker service is enabled and running
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+  tasks:
+    - name: Log in to the container registry
+      community.docker.docker_login:
+        registry_url: "{{ cashflow_registry }}"
+        username: "{{ cashflow_registry_user }}"
+        password: "{{ cashflow_registry_token }}"
+        reauth: true
+      no_log: true
+      changed_when: false
+
+    - name: Pull the published application image
+      community.docker.docker_image:
+        name: "{{ cashflow_image_repository }}"
+        tag: "{{ cashflow_image_tag }}"
+        source: pull
+        force_source: false
+      register: cashflow_pull
+
+    - name: Ensure the application data volume exists
+      community.docker.docker_volume:
+        name: "{{ cashflow_volume_name }}"
+        state: present
+
+    - name: Ensure the application container is running the published image
+      community.docker.docker_container:
+        name: "{{ cashflow_container_name }}"
+        image: "{{ cashflow_image }}"
+        state: started
+        restart_policy: unless-stopped
+        stdin_open: true
+        detach: true
+        command: ["{{ cashflow_data_dir }}"]
+        volumes:
+          - "{{ cashflow_volume_name }}:{{ cashflow_data_dir }}"
+        env:
+          APP_VERSION: "{{ cashflow_image_tag }}"
+      register: cashflow_container
+
+    - name: Read the current state of the application container
+      community.docker.docker_container_info:
+        name: "{{ cashflow_container_name }}"
+      register: cashflow_container_info
+
+    - name: Verify that the container runs the expected image
+      ansible.builtin.assert:
+        that:
+          - cashflow_container_info.container.State.Running | bool
+          - cashflow_container_info.container.Config.Image == cashflow_image
+        fail_msg: >-
+          Container {{ cashflow_container_name }} is not running {{ cashflow_image }}
+        quiet: true
+
+    - name: Run an in-container functional smoke test
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - "{{ cashflow_container_name }}"
+          - sh
+          - -c
+          - "printf 'help\\nexit\\n' | java -jar /app/cashflow.jar /tmp/smoke"
+      register: cashflow_smoke
+      changed_when: false
+      retries: 3
+      delay: 3
+      until: cashflow_smoke.rc == 0
+
+    - name: Verify that the application answers inside the container
+      ansible.builtin.assert:
+        that:
+          - "'help' in cashflow_smoke.stdout"
+          - "'CashFlow' in cashflow_smoke.stdout"
+        fail_msg: "The application inside the container did not answer the smoke scenario"
+        quiet: true
+
+    - name: Report the deployment result
+      ansible.builtin.debug:
+        msg:
+          - "Image deployed: {{ cashflow_image }}"
+          - "Container: {{ cashflow_container_name }} (status {{ cashflow_container_info.container.State.Status }})"
+          - "Data volume: {{ cashflow_volume_name }} -> {{ cashflow_data_dir }}"
+          - "Image pulled now: {{ cashflow_pull.changed }}"
+          - "Container changed now: {{ cashflow_container.changed }}"
