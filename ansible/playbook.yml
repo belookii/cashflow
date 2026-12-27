@@ -74,7 +74,7 @@
         image: "{{ cashflow_image }}"
         state: started
         restart_policy: unless-stopped
-        stdin_open: true
+        interactive: true
         detach: true
         command: ["{{ cashflow_data_dir }}"]
         volumes:
