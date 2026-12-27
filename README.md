@@ -28,7 +28,9 @@ java -jar target/cashflow.jar /path/to/data
 ## Docker-образ
 
 Образ публикуется в GitHub Container Registry (GHCR) при каждом пуше в `master`:
-`ghcr.io/belookii/cashflow:1.0.<номер запуска>` и `ghcr.io/belookii/cashflow:latest`.
+`ghcr.io/belookii/cashflow:1.0.0-<номер запуска>` (версия приложения + номер сборки),
+`ghcr.io/belookii/cashflow:1.0.0-sha-<короткий SHA коммита>` и дополнительный тег `latest`.
+Тег `latest` никогда не используется как единственный идентификатор версии.
 Сборка многоэтапная (multistage): Maven-этап собирает JAR, в финальный образ копируется только
 `cashflow.jar` и JRE 17 (Alpine).
 
@@ -178,15 +180,96 @@ CSV-снимок (`export csv` / `import csv`) содержит те же дан
 ## Тестирование
 
 ```bash
-mvn test       # 53 unit- и интеграционных тестов
+mvn test       # 53 unit- и интеграционных теста
 mvn verify     # тесты + Checkstyle + сборка исполняемого JAR
 ```
 
 Тесты покрывают модель и подсчёты, авторизацию, бюджеты и оповещения, сохранение/загрузку, экспорт/импорт
-и полные CLI-сценарии. GitHub Actions (`.github/workflows/ci-cd.yml`) при push и pull request выполняет
-`mvn -B clean verify`, кэширует зависимости Maven, сохраняет `cashflow.jar` и отчёты тестов в артефактах,
-затем проверяет запуск собранного JAR в джобе `deploy`. При push в `master` джоба `docker` собирает
-многоэтапный Docker-образ, тегирует его (`1.0.<run_number>` и `latest`), публикует в GHCR и проверяет запуск контейнера.
+и полные CLI-сценарии.
+
+Сквозной сценарий E2E запускается против собранного Docker-образа:
+
+```bash
+bash e2e/e2e-cli.sh cashflow:e2e e2e-report
+```
+
+Сценарий проверяет версию образа, регистрацию и вход пользователя, создание категорий, доход и расходы,
+построение отчёта (`63,000.00` доход, `3,300.00` расходы, баланс `59,700.00`), сохранение данных в томе
+`cashflow-data` между контейнерами и экспорт кошелька в файл внутри тома.
+
+## CI/CD pipeline
+
+`.github/workflows/ci-cd.yml` запускается на `push` в `master`, на `pull_request` и вручную (`workflow_dispatch`).
+
+| Job | Что делает | Когда |
+| --- | --- | --- |
+| `secret-scan` | Gitleaks: поиск токенов, паролей и ключей в репозитории и истории | всегда |
+| `sast` | CodeQL (`security-extended`): статический анализ Java-кода | всегда |
+| `sca` | Trivy fs: уязвимости прямых и транзитивных зависимостей; `dependency-review` для PR | всегда |
+| `iac-lint` | Hadolint для `Dockerfile`, ansible-lint для `ansible/playbook.yml` | всегда |
+| `test` | `mvn clean verify`: unit- и интеграционные тесты (53), Checkstyle, сборка JAR | всегда |
+| `e2e` | сборка образа и сквозной сценарий `e2e/e2e-cli.sh` против него | всегда |
+| `publish` | сборка multistage-образа и публикация в GHCR с версионными тегами, Trivy-скан образа, проверка `--version` | push / ручной запуск |
+| `deploy` | вызов переиспользуемого workflow `deploy.yml`: Ansible-деплой опубликованного тега на удалённый сервер | push / ручной запуск |
+
+Порядок отражает жизненный цикл приложения: сначала качество и безопасность кода, затем тесты,
+затем E2E против реального образа, затем публикация версии и только после этого — деплой.
+Деплой не запускается, пока не прошли все проверки безопасности, тесты и E2E.
+
+Отчёты сохраняются артефактами (`surefire-reports`, `e2e-report`, `sca-reports`, `image-scan-reports`,
+`gitleaks-report`, `iac-lint-reports`, `ansible-deploy-logs`), результаты Trivy и Ansible дополнительно
+публикуются в `GITHUB_STEP_SUMMARY`, SARIF-отчёты CodeQL попадают в Security → Code scanning.
+
+## Деплой через Ansible
+
+`ansible/playbook.yml` разворачивает опубликованный образ на удалённом Linux-сервере с Docker Engine:
+
+1. проверяет, что переданы параметры образа и доступа;
+2. устанавливает `docker.io` и `python3-docker` (идемпотентно через `apt`);
+3. поднимает службу Docker;
+4. логинится в GHCR (токен берётся из переменных окружения, `no_log: true`);
+5. скачивает нужный тег образа;
+6. создаёт том `cashflow-data`;
+7. запускает контейнер `cashflow` с этим томом в `/app/data`;
+8. проверяет, что контейнер запущен именно с ожидаемым образом, и выполняет внутри контейнера
+   функциональный smoke-сценарий (`help` / `exit`).
+
+Playbook идемпотентен: workflow запускает его дважды с одним тегом, и второй запуск должен вернуть
+`changed=0`. Контейнер приложения работает в интерактивном режиме (`docker run -d -i`), поэтому процесс
+не завершается по EOF, а данные сохраняются в именованном томе.
+
+Ручной деплой уже опубликованного тега без пересборки:
+
+```bash
+gh workflow run deploy.yml -f image_tag=1.0.0-9
+```
+
+Локальный запуск playbook (нужны `ansible-core` и коллекция `community.docker`):
+
+```bash
+cd ansible
+ansible-galaxy collection install -r requirements.yml
+export CASHFLOW_IMAGE_REPOSITORY=ghcr.io/belookii/cashflow
+export CASHFLOW_IMAGE_TAG=1.0.0-9
+export CASHFLOW_REGISTRY_USER=<логин>
+export CASHFLOW_REGISTRY_TOKEN=<токен с правом read:packages>
+ansible-playbook -i inventory/hosts.ini playbook.yml
+```
+
+## Секреты
+
+В репозитории хранятся только в GitHub Actions Secrets, в исходниках и артефактах их нет:
+
+| Secret | Назначение |
+| --- | --- |
+| `SSH_HOST` | адрес удалённого сервера |
+| `SSH_USER` | пользователь, под которым выполняется деплой |
+| `SSH_PORT` | SSH-порт (по умолчанию 22) |
+| `SSH_KEY` | приватный ключ деплоя (публичная часть лежит в `~/.ssh/authorized_keys` сервера) |
+
+Токен GHCR на сервере не хранится: workflow передаёт `GITHUB_TOKEN` в Ansible через переменные окружения
+только на время запуска. Инвентарь `ansible/inventory/hosts.ini` генерируется из секретов на лету
+и исключён из git.
 
 ## Структура репозитория
 
@@ -194,8 +277,14 @@ mvn verify     # тесты + Checkstyle + сборка исполняемого
 src/main/java/com/promoit/cashflow/   # исходный код приложения
 src/test/java/com/promoit/cashflow/   # тесты и тестовые заглушки
 config/checkstyle/checkstyle.xml      # правила оформления кода
-Dockerfile                            # multistage-сборка образа (Maven + JRE Alpine)
+Dockerfile                            # multistage-сборка образа (Maven + JRE Alpine, non-root, HEALTHCHECK)
 .dockerignore                         # исключения для контекста Docker
-.github/workflows/ci-cd.yml           # CI/CD: сборка, тесты, кэш, артефакты и публикация образа в GHCR
+e2e/e2e-cli.sh                        # сквозной E2E-сценарий против Docker-образа
+ansible/playbook.yml                  # идемпотентный деплой контейнера на удалённый сервер
+ansible/requirements.yml              # коллекция community.docker
+ansible/ansible.cfg                   # настройки подключения
+ansible/inventory/hosts.ini.example   # пример инвентаря (рабочий файл генерируется в CI)
+.github/workflows/ci-cd.yml           # CI/CD: проверки, тесты, E2E, публикация, деплой
+.github/workflows/deploy.yml          # переиспользуемый workflow деплоя (Ansible + ручной запуск)
 pom.xml                               # зависимости, плагины и точка входа
 ```

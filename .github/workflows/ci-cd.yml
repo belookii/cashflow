@@ -372,6 +372,9 @@ jobs:
     name: Deploy with Ansible
     needs: publish
     if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: read
     uses: ./.github/workflows/deploy.yml
     with:
       image_tag: ${{ needs.publish.outputs.image_tag }}
