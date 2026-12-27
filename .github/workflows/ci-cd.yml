@@ -275,7 +275,7 @@ jobs:
       contents: read
       packages: write
     outputs:
-      version: ${{ steps.tags.outputs.version }}
+      image_tag: ${{ steps.image.outputs.tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -299,6 +299,10 @@ jobs:
             type=raw,value=${{ env.APP_VERSION }}-${{ github.run_number }}
             type=sha,prefix=${{ env.APP_VERSION }}-sha-,format=short
             type=raw,value=latest
+
+      - name: Resolve the published image tag
+        id: image
+        run: echo "tag=${APP_VERSION}-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
 
       - name: Build and push the image
         uses: docker/build-push-action@v6
@@ -368,132 +372,7 @@ jobs:
     name: Deploy with Ansible
     needs: publish
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: read
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install Ansible (includes the community.docker collection)
-        run: |
-          python -m pip install --upgrade pip
-          pip install "ansible>=10,<13"
-
-      - name: Prepare the SSH key and inventory from repository secrets
-        env:
-          SSH_HOST: ${{ secrets.SSH_HOST }}
-          SSH_USER: ${{ secrets.SSH_USER }}
-          SSH_PORT: ${{ secrets.SSH_PORT }}
-          SSH_KEY: ${{ secrets.SSH_KEY }}
-        run: |
-          set -euo pipefail
-          mkdir -p ~/.ssh
-          printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/cashflow_deploy
-          chmod 600 ~/.ssh/cashflow_deploy
-          HOST="$(printf '%s' "${SSH_HOST:-}" | tr -d '[:space:]')"
-          LOGIN="$(printf '%s' "${SSH_USER:-}" | tr -d '[:space:]')"
-          PORT="$(printf '%s' "${SSH_PORT:-}" | tr -d '[:space:]')"
-          PORT="${PORT:-22}"
-          if [ -z "$HOST" ] || [ -z "$LOGIN" ]; then
-            echo "::error::Repository secrets SSH_HOST and SSH_USER must not be empty"
-            exit 1
-          fi
-          if ! printf '%s' "$PORT" | grep -Eq '^[0-9]{1,5}$'; then
-            echo "::error::Repository secret SSH_PORT must contain digits only"
-            exit 1
-          fi
-          printf '[app]\ncashflow ansible_host=%s ansible_user=%s ansible_port=%s\n' \
-            "$HOST" "$LOGIN" "$PORT" > ansible/inventory/hosts.ini
-          echo "Inventory prepared for ${LOGIN}@${HOST}:${PORT}"
-
-      - name: Check SSH connectivity to the target host
-        env:
-          SSH_HOST: ${{ secrets.SSH_HOST }}
-          SSH_USER: ${{ secrets.SSH_USER }}
-          SSH_PORT: ${{ secrets.SSH_PORT }}
-        run: |
-          set -uo pipefail
-          HOST="$(printf '%s' "${SSH_HOST:-}" | tr -d '[:space:]')"
-          LOGIN="$(printf '%s' "${SSH_USER:-}" | tr -d '[:space:]')"
-          PORT="$(printf '%s' "${SSH_PORT:-}" | tr -d '[:space:]')"
-          PORT="${PORT:-22}"
-          probe() { timeout 10 bash -c "</dev/tcp/${HOST}/$1" 2>/dev/null; }
-          if probe "$PORT"; then
-            echo "RESULT: the configured SSH port is reachable from the runner"
-          else
-            echo "::error::RESULT: the configured SSH port is NOT reachable from the runner"
-          fi
-          if probe 22; then
-            echo "RESULT: port 22 is reachable from the runner"
-          else
-            echo "::error::RESULT: port 22 is NOT reachable from the runner"
-          fi
-          ssh -i ~/.ssh/cashflow_deploy -p "$PORT" -o BatchMode=yes -o StrictHostKeyChecking=no \
-            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 "$LOGIN@$HOST" \
-            'uname -sr; docker --version 2>/dev/null || echo "docker is not installed yet"' \
-            || echo "RESULT: ssh login with the deploy key failed"
-      - name: Deploy the published image
-        env:
-          CASHFLOW_IMAGE_REPOSITORY: ${{ env.IMAGE_NAME }}
-          CASHFLOW_IMAGE_TAG: ${{ env.APP_VERSION }}-${{ github.run_number }}
-          CASHFLOW_REGISTRY: ghcr.io
-          CASHFLOW_REGISTRY_USER: ${{ github.actor }}
-          CASHFLOW_REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ANSIBLE_HOST_KEY_CHECKING: 'False'
-        run: |
-          set -euo pipefail
-          cd ansible
-          ansible-playbook -i inventory/hosts.ini playbook.yml \
-            --private-key ~/.ssh/cashflow_deploy | tee ../deploy-first-run.log
-
-      - name: Run the same deployment again to prove idempotency
-        env:
-          CASHFLOW_IMAGE_REPOSITORY: ${{ env.IMAGE_NAME }}
-          CASHFLOW_IMAGE_TAG: ${{ env.APP_VERSION }}-${{ github.run_number }}
-          CASHFLOW_REGISTRY: ghcr.io
-          CASHFLOW_REGISTRY_USER: ${{ github.actor }}
-          CASHFLOW_REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ANSIBLE_HOST_KEY_CHECKING: 'False'
-        run: |
-          set -euo pipefail
-          cd ansible
-          ansible-playbook -i inventory/hosts.ini playbook.yml \
-            --private-key ~/.ssh/cashflow_deploy | tee ../deploy-second-run.log
-
-      - name: Check the Ansible recap of both runs
-        run: |
-          set -euo pipefail
-          SECOND_RECAP="$(grep -E 'changed=' deploy-second-run.log | tail -n 1)"
-          {
-            echo "### Ansible deployment"
-            echo "- Image: \`${IMAGE_NAME}:${APP_VERSION}-${GITHUB_RUN_NUMBER}\`"
-            echo "- First run recap: \`$(grep -E 'changed=' deploy-first-run.log | tail -n 1)\`"
-            echo "- Second run recap (idempotency): \`${SECOND_RECAP}\`"
-            echo '```'
-            grep -E 'Image deployed|Container:|Data volume|changed=' deploy-second-run.log || true
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          if echo "$SECOND_RECAP" | grep -q 'changed=0'; then
-            echo "Idempotency confirmed: the second Ansible run changed nothing"
-          else
-            echo "::error::The second Ansible run reported changes: ${SECOND_RECAP}"
-            exit 1
-          fi
-
-      - name: Upload deployment logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ansible-deploy-logs
-          path: |
-            deploy-first-run.log
-            deploy-second-run.log
-          if-no-files-found: ignore
-          retention-days: 30
+    uses: ./.github/workflows/deploy.yml
+    with:
+      image_tag: ${{ needs.publish.outputs.image_tag }}
+    secrets: inherit
