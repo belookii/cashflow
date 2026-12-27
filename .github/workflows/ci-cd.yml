@@ -413,6 +413,32 @@ jobs:
             "$HOST" "$LOGIN" "$PORT" > ansible/inventory/hosts.ini
           echo "Inventory prepared for ${LOGIN}@${HOST}:${PORT}"
 
+      - name: Check SSH connectivity to the target host
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: |
+          set -uo pipefail
+          HOST="$(printf '%s' "${SSH_HOST:-}" | tr -d '[:space:]')"
+          LOGIN="$(printf '%s' "${SSH_USER:-}" | tr -d '[:space:]')"
+          PORT="$(printf '%s' "${SSH_PORT:-}" | tr -d '[:space:]')"
+          PORT="${PORT:-22}"
+          probe() { timeout 10 bash -c "</dev/tcp/${HOST}/$1" 2>/dev/null; }
+          if probe "$PORT"; then
+            echo "RESULT: the configured SSH port is reachable from the runner"
+          else
+            echo "::error::RESULT: the configured SSH port is NOT reachable from the runner"
+          fi
+          if probe 22; then
+            echo "RESULT: port 22 is reachable from the runner"
+          else
+            echo "::error::RESULT: port 22 is NOT reachable from the runner"
+          fi
+          ssh -i ~/.ssh/cashflow_deploy -p "$PORT" -o BatchMode=yes -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 "$LOGIN@$HOST" \
+            'uname -sr; docker --version 2>/dev/null || echo "docker is not installed yet"' \
+            || echo "RESULT: ssh login with the deploy key failed"
       - name: Deploy the published image
         env:
           CASHFLOW_IMAGE_REPOSITORY: ${{ env.IMAGE_NAME }}
