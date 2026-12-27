@@ -41,6 +41,9 @@ log "Scenario 2/4: register, login, record income and expenses, build a report"
 FIRST_RUN="$(printf '%s\n' \
     'register e2e_user Str0ng!Pass' \
     'login e2e_user Str0ng!Pass' \
+    'category add income Salary' \
+    'category add expense Food' \
+    'category add expense Transport' \
     'income Salary 63000 2026-11-01' \
     'expense Food 300 2026-11-02' \
     'expense Transport 3000 2026-11-03' \
