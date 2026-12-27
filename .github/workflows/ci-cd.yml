@@ -395,13 +395,23 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/cashflow_deploy
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/cashflow_deploy
           chmod 600 ~/.ssh/cashflow_deploy
-          cat > ansible/inventory/hosts.ini <<EOF
-          [app]
-          cashflow ansible_host=${SSH_HOST} ansible_user=${SSH_USER} ansible_port=${SSH_PORT:-22}
-          EOF
-          cat ansible/inventory/hosts.ini
+          HOST="$(printf '%s' "${SSH_HOST:-}" | tr -d '[:space:]')"
+          LOGIN="$(printf '%s' "${SSH_USER:-}" | tr -d '[:space:]')"
+          PORT="$(printf '%s' "${SSH_PORT:-}" | tr -d '[:space:]')"
+          PORT="${PORT:-22}"
+          if [ -z "$HOST" ] || [ -z "$LOGIN" ]; then
+            echo "::error::Repository secrets SSH_HOST and SSH_USER must not be empty"
+            exit 1
+          fi
+          if ! printf '%s' "$PORT" | grep -Eq '^[0-9]{1,5}$'; then
+            echo "::error::Repository secret SSH_PORT must contain digits only"
+            exit 1
+          fi
+          printf '[app]\ncashflow ansible_host=%s ansible_user=%s ansible_port=%s\n' \
+            "$HOST" "$LOGIN" "$PORT" > ansible/inventory/hosts.ini
+          echo "Inventory prepared for ${LOGIN}@${HOST}:${PORT}"
 
       - name: Deploy the published image
         env:
